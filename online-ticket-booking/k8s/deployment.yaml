@@ -1,0 +1,218 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ticket-app
+---
+# Secrets (use kubectl create secret if you want to avoid storing password in YAML)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ticket-secret
+  namespace: ticket-app
+type: Opaque
+stringData:
+  db_user: "ticketuser"
+  db_password: "password"
+  database_url: "postgres://ticketuser:password@ticket-db.ticket-app.svc.cluster.local:5432/ticketdb"
+---
+# Optional: Postgres StatefulSet for local/dev
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticket-db
+  namespace: ticket-app
+spec:
+  ports:
+    - name: pg
+      port: 5432
+  clusterIP: None
+  selector:
+    app: ticket-db
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ticket-db
+  namespace: ticket-app
+spec:
+  serviceName: ticket-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ticket-db
+  template:
+    metadata:
+      labels:
+        app: ticket-db
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:15
+          env:
+            - name: POSTGRES_DB
+              value: ticketdb
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ticket-secret
+                  key: db_user
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ticket-secret
+                  key: db_password
+          ports:
+            - containerPort: 5432
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+        storageClassName: standard
+---
+# Backend Deployment + Service
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ticket-backend
+  namespace: ticket-app
+  labels:
+    app: ticket-backend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ticket-backend
+  template:
+    metadata:
+      labels:
+        app: ticket-backend
+    spec:
+      containers:
+        - name: backend
+          image: ticket-backend:local   # replace with <DOCKER_USER>/ticket-backend:latest if you pushed to registry
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ticket-secret
+                  key: database_url
+            - name: NODE_ENV
+              value: "production"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticket-backend-svc
+  namespace: ticket-app
+spec:
+  selector:
+    app: ticket-backend
+  ports:
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP
+  type: ClusterIP
+---
+# Frontend Deployment + Service
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ticket-frontend
+  namespace: ticket-app
+  labels:
+    app: ticket-frontend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ticket-frontend
+  template:
+    metadata:
+      labels:
+        app: ticket-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: ticket-frontend:local  # replace with registry image if you push
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          env:
+            - name: API_URL
+              value: "http://ticket-backend-svc.ticket-app.svc.cluster.local:8080"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 30
+            periodSeconds: 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticket-frontend-svc
+  namespace: ticket-app
+spec:
+  selector:
+    app: ticket-frontend
+  ports:
+    - port: 80
+      targetPort: 80
+  type: ClusterIP
+---
+# Optional Ingress (requires ingress controller)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ticket-ingress
+  namespace: ticket-app
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+spec:
+  rules:
+    - host: YOUR_DOMAIN           # replace with real DNS name or skip and use port-forward
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ticket-frontend-svc
+                port:
+                  number: 80
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: ticket-backend-svc
+                port:
+                  number: 8080
